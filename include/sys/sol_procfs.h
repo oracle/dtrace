@@ -42,6 +42,7 @@ typedef struct prmap {
 	uintptr_t pr_vaddr;	/* virtual address of mapping */
 	char	*pr_mapaddrname; /* address text from /proc/<pid>/maps */
 	size_t	pr_size;	/* size of mapping in bytes */
+	uint64_t pr_offset;	/* offset of the mapping in the backing file */
 	int	pr_mflags;	/* protection and attribute flags (see below) */
 	dev_t	pr_dev;		/* device number */
 	ino_t	pr_inum;	/* inode number */
