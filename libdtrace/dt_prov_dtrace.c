@@ -208,11 +208,13 @@ static char *uprobe_spec(pid_t pid, const char *prb)
 		if (mapp == NULL)
 			goto out;
 
-		if (mapp->pr_file->first_segment != mapp)
-			mapp = mapp->pr_file->first_segment;
-
+		/*
+		 * The uprobe spec takes a file offset: convert through the
+		 * mapping that contains the symbol, not the first segment
+		 * (their p_vaddr - p_offset differ, e.g. with LLVM lld).
+		 */
 		asprintf(&spec, "%s:0x%lx", mapp->pr_file->prf_mapname,
-			 sym.st_value - mapp->pr_vaddr);
+			 sym.st_value - mapp->pr_vaddr + mapp->pr_offset);
 	}
 
 out:
