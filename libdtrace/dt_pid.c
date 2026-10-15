@@ -57,11 +57,41 @@ typedef struct dt_pid_probe {
 	const char *dpp_fname;
 	uintptr_t dpp_base;
 	uintptr_t dpp_vaddr;
+	const prmap_file_t *dpp_file;
 	Lmid_t dpp_lmid;
 	uint_t dpp_nmatches;
 	GElf_Sym dpp_last;
 	uint_t dpp_last_taken;
 } dt_pid_probe_t;
+
+/*
+ * Convert an address in the victim into an offset in the file that backs the
+ * mapping containing it, which is what uprobes are placed by.
+ *
+ * Subtracting the load address of the first segment instead gives a file
+ * offset only if the segment containing the address has the same
+ * p_vaddr - p_offset as the first segment, as the text segment does with
+ * GNU ld.  LLVM lld packs segments in the file but starts each on a new page
+ * in memory, so probes in its text segment would land a page off.
+ */
+static uint64_t
+dt_pid_file_offset(const dt_pid_probe_t *pp, uintptr_t addr)
+{
+	const prmap_file_t *prf = pp->dpp_file;
+	size_t i;
+
+	if (prf != NULL) {
+		for (i = 0; i < prf->prf_num_mappings; i++) {
+			const prmap_t *pmp = prf->prf_mappings[i];
+
+			if (addr >= pmp->pr_vaddr &&
+			    addr < pmp->pr_vaddr + pmp->pr_size)
+				return addr - pmp->pr_vaddr + pmp->pr_offset;
+		}
+	}
+
+	return addr - pp->dpp_vaddr;
+}
 
 /*
  * Compose the lmid and object name into the canonical representation. We
@@ -184,7 +214,7 @@ dt_pid_per_sym(dt_pid_probe_t *pp, const GElf_Sym *symp, const char *func)
 	psp->pps_fn = strdup(pp->dpp_fname);
 	psp->pps_fun = (char *) func;
 	psp->pps_nameoff = 0;
-	psp->pps_off = symp->st_value - pp->dpp_vaddr;
+	psp->pps_off = dt_pid_file_offset(pp, symp->st_value);
 
 	/*
 	 * The special function "-" means the probe name is an absolute
@@ -215,7 +245,7 @@ dt_pid_per_sym(dt_pid_probe_t *pp, const GElf_Sym *symp, const char *func)
 		}
 
 		psp->pps_prb = (char*)pp->dpp_name;
-		psp->pps_off = off - pp->dpp_vaddr;
+		psp->pps_off = dt_pid_file_offset(pp, off);
 
 		if (dt_pid_create_one_probe(pp->dpp_pr, dtp, psp, DTPPT_ABSOFFSETS) < 0)
 			rc = dt_pid_error(dtp, dpr, D_PROC_CREATEFAIL,
@@ -270,7 +300,7 @@ dt_pid_per_sym(dt_pid_probe_t *pp, const GElf_Sym *symp, const char *func)
 		}
 
 		psp->pps_nameoff = off;
-		psp->pps_off = symp->st_value - pp->dpp_vaddr + off;
+		psp->pps_off = dt_pid_file_offset(pp, symp->st_value + off);
 		if (dt_pid_create_one_probe(pp->dpp_pr, dtp,
 					psp, DTPPT_OFFSETS) < 0) {
 			rc = dt_pid_error(dtp, dpr, D_PROC_CREATEFAIL,
@@ -395,7 +425,7 @@ dt_pid_per_sym(dt_pid_probe_t *pp, const GElf_Sym *symp, const char *func)
 				continue;
 
 			psp->pps_nameoff = off;
-			psp->pps_off = symp->st_value - pp->dpp_vaddr + off;
+			psp->pps_off = dt_pid_file_offset(pp, symp->st_value + off);
 			if (dt_pid_create_one_probe(pp->dpp_pr, dtp,
 						psp, DTPPT_OFFSETS) >= 0)
 				nmatches++;
@@ -473,6 +503,7 @@ dt_pid_per_mod(void *arg, const prmap_t *pmp, const char *obj)
 	pp->dpp_inum = pmp->pr_inum;
 	pp->dpp_vaddr = pmp->pr_file->first_segment->pr_vaddr;
 	pp->dpp_base = (pmp->pr_mflags & MA_PIC) ? pp->dpp_vaddr : 0;
+	pp->dpp_file = pmp->pr_file;
 
 	/*
 	 * Note: if an execve() happens in the victim after this point, the
@@ -671,6 +702,7 @@ dt_pid_create_pid_probes_proc(dtrace_probedesc_t *pdp, dtrace_hdl_t *dtp,
 	pp.dpp_name = pdp->prb[0] != '\0' ? pdp->prb : "*";
 	pp.dpp_last_taken = 0;
 	pp.dpp_fname = NULL;
+	pp.dpp_file = NULL;
 
 	if (strcmp(pp.dpp_func, "-") == 0) {
 		const prmap_t *aout, *pmp;
