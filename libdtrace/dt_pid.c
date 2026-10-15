@@ -1195,7 +1195,14 @@ dt_pid_create_usdt_probes_proc(dtrace_hdl_t *dtp, pid_t pid, dt_proc_t *dpr,
 			psp.pps_dev = pmp->pr_dev;
 			psp.pps_inum = pmp->pr_inum;
 			psp.pps_pid = dpr->dpr_pid;
-			psp.pps_off = tp->tracepoint.addr - pmp->pr_file->first_segment->pr_vaddr;
+			/*
+			 * uprobes are placed by file offset: convert through
+			 * the mapping that contains the tracepoint.  That need
+			 * not be the first segment, and its p_vaddr - p_offset
+			 * can differ from the first segment's (LLVM lld).
+			 */
+			psp.pps_off = tp->tracepoint.addr - pmp->pr_vaddr +
+				      pmp->pr_offset;
 			psp.pps_nameoff = 0;
 
 			if (nargv) {
