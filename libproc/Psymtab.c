@@ -1675,6 +1675,25 @@ Paddr2mptr(struct ps_prochandle *P, uintptr_t addr)
 }
 
 /*
+ * The base name of an object: ld.so's name for it if we have the link map,
+ * else the base name of the file it is mapped from (e.g. after a noninvasive
+ * grab, which has no rtld_db).
+ */
+static const char *
+file_basename(const file_info_t *fp)
+{
+	const char *p;
+
+	if (fp->file_lbase != NULL)
+		return fp->file_lbase;
+	if (fp->file_pname == NULL)
+		return NULL;
+	if ((p = strrchr(fp->file_pname, '/')) != NULL)
+		return p + 1;
+	return fp->file_pname;
+}
+
+/*
  * Given a shared object name, return the map_info_t for it.  If no matching
  * object is found, return NULL.  Normally, the link maps contain the full
  * object pathname, e.g. /usr/lib/libc.so.1.  We allow the object name to
@@ -1697,6 +1716,7 @@ object_to_map(struct ps_prochandle *P, Lmid_t lmid, const char *objname)
 {
 	map_info_t *mp;
 	file_info_t *fp;
+	const char *base;
 	size_t objlen;
 	uint_t i;
 
@@ -1726,7 +1746,7 @@ object_to_map(struct ps_prochandle *P, Lmid_t lmid, const char *objname)
 		 * one; if none (unlikely), just return the mapping we matched.
 		 */
 		if ((fp->file_pname && strcmp(fp->file_pname, objname) == 0) ||
-		    (fp->file_lbase && strcmp(fp->file_lbase, objname) == 0) ||
+		    ((base = file_basename(fp)) && strcmp(base, objname) == 0) ||
 		    (fp->file_lname && strcmp(fp->file_lname, objname) == 0))
 			return fp->file_map != -1 ? &P->mappings[fp->file_map] : mp;
 	}
@@ -1750,9 +1770,9 @@ object_to_map(struct ps_prochandle *P, Lmid_t lmid, const char *objname)
 		 * If we match, return the primary text mapping, if there is
 		 * one; if none (unlikely), just return the mapping we matched.
 		 */
-		if (fp->file_lbase &&
-		    (strncmp(fp->file_lbase, objname, objlen) == 0) &&
-		    (fp->file_lbase[objlen] == '.'))
+		if ((base = file_basename(fp)) != NULL &&
+		    (strncmp(base, objname, objlen) == 0) &&
+		    (base[objlen] == '.'))
 			return fp->file_map != -1 ? &P->mappings[fp->file_map] : mp;
 	}
 
@@ -2253,8 +2273,14 @@ Pobject_iter(struct ps_prochandle *P, proc_map_f *func, void *cd)
 	    cnt; cnt--, fptr = dt_list_next(fptr)) {
 		const char *lname;
 
+		/*
+		 * Without the link map (noninvasive grab), name the object by
+		 * the file it is mapped from.
+		 */
 		if (fptr->file_lname != NULL)
 			lname = fptr->file_lname;
+		else if (fptr->file_pname != NULL)
+			lname = fptr->file_pname;
 		else
 			lname = "";
 
@@ -2329,6 +2355,15 @@ Plmid(struct ps_prochandle *P, uintptr_t addr, Lmid_t *lmidp)
 	if ((mptr = Paddr2mptr(P, addr)) != NULL &&
 	    (fptr = mptr->map_file) != NULL && fptr->file_lo != NULL) {
 		*lmidp = fptr->file_lo->rl_lmident;
+		return 0;
+	}
+
+	/*
+	 * Without rtld_db (a noninvasive grab, or no dynamic linker) there is
+	 * no link map: every mapped object is on the base link map.
+	 */
+	if (mptr != NULL && P->rap == NULL) {
+		*lmidp = LM_ID_BASE;
 		return 0;
 	}
 
