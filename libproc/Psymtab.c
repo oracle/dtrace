@@ -1593,14 +1593,20 @@ Pbuild_file_symtab(struct ps_prochandle *P, file_info_t *fptr)
 		goto elf_bad_noaddr;
 	}
 
+	/*
+	 * The first mapping starts at the load bias plus the first
+	 * PT_LOAD's page-aligned p_vaddr.  Subtract all of that, not just
+	 * the part of p_vaddr below p_align, or objects linked at a
+	 * non-zero address (GNU ld -Ttext-segment, lld --image-base) get a
+	 * bias that is too high by that address.
+	 */
 	fptr->file_dyn_base = prf->first_segment->pr_vaddr -
-	    (phdr->p_vaddr & (phdr->p_align - 1));
+	    (phdr->p_vaddr & ~((GElf_Addr)sysconf(_SC_PAGESIZE) - 1));
 
 	_dprintf("setting file_dyn_base for %s to %lx, "
 	    "from load address of %lx and phdr vaddr of %lx\n",
 	    fptr->file_pname, (long)fptr->file_dyn_base,
-	    prf->first_segment->pr_vaddr,
-	    (phdr->p_vaddr & (phdr->p_align - 1)));
+	    prf->first_segment->pr_vaddr, (long)phdr->p_vaddr);
 
 ret:
 	*jmp_pad = old_exec_jmp;
