@@ -2306,6 +2306,36 @@ Pobject_iter(struct ps_prochandle *P, proc_map_f *func, void *cd)
 }
 
 /*
+ * Given an address in the process, return in *biasp the load bias of the
+ * object mapped there: the difference between its runtime and its
+ * link-time addresses (0 for ET_EXEC objects).  Returns 0 on success, -1
+ * on failure.
+ */
+int
+Paddr_to_load_bias(struct ps_prochandle *P, uintptr_t addr, uintptr_t *biasp)
+{
+	map_info_t *mptr;
+	file_info_t *fptr;
+
+	if (P->state == PS_DEAD)
+		return -1;
+
+	Pupdate_maps(P);
+	Pupdate_lmids(P);
+
+	if ((mptr = Paddr2mptr(P, addr)) == NULL ||
+	    (fptr = mptr->map_file) == NULL)
+		return -1;
+
+	Pbuild_file_symtab(P, fptr);
+	if (fptr->file_elf == NULL)
+		return -1;
+
+	*biasp = fptr->file_dyn_base;
+	return 0;
+}
+
+/*
  * Given a virtual address, return the name of the underlying
  * mapped object (file) as provided by the dynamic linker.
  * Failing that, return the basename of its name on disk.
