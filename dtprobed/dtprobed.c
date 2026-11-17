@@ -502,9 +502,6 @@ handle_usdt_notes(pid_t pid, uintptr_t addr)
 	dh.dofhp_addr = mapp->pr_vaddr;
 	dh.dofhp_dof = 0;
 
-	fuse_log(FUSE_LOG_DEBUG, "%i: DOF helper { '%s', %lx, %lx }\n",
-		 pid, dh.dofhp_mod, dh.dofhp_addr, dh.dofhp_dof);
-
 	exec_mapp = Plmid_to_map(P, LM_ID_BASE, PR_OBJ_EXEC);
 	if (exec_mapp == NULL || (prf = exec_mapp->pr_file) == NULL) {
 		fuse_log(FUSE_LOG_ERR, "%i: dtprobed: cannot look up mapping (process dead?)\n",
@@ -537,6 +534,30 @@ handle_usdt_notes(pid_t pid, uintptr_t addr)
 		goto elf_err;
 	if (ehdr.e_type == ET_EXEC)
 		dh.dofhp_addr = 0;
+	else {
+		size_t nphdrs, i;
+		GElf_Phdr phdr;
+
+		/*
+		 * dofhp_addr is the load address of the first segment.  The
+		 * load bias is that minus the page-aligned p_vaddr of the
+		 * first PT_LOAD segment, which is not 0 for objects linked at a
+		 * non-zero address (GNU ld -Ttext-segment, lld --image-base).
+		 */
+		if (elf_getphdrnum(elf, &nphdrs) == 0) {
+			for (i = 0; i < nphdrs; i++) {
+				if (gelf_getphdr(elf, i, &phdr) == NULL ||
+				    phdr.p_type != PT_LOAD)
+					continue;
+				dh.dofhp_addr -= phdr.p_vaddr &
+				    ~((GElf_Addr)sysconf(_SC_PAGESIZE) - 1);
+				break;
+			}
+		}
+	}
+
+	fuse_log(FUSE_LOG_DEBUG, "%i: DOF helper { '%s', %lx, %lx }\n",
+		 pid, dh.dofhp_mod, dh.dofhp_addr, dh.dofhp_dof);
 
 	while ((scn = elf_nextscn(elf, scn)) != NULL) {
 		const char *name;
