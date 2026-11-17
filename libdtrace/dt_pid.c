@@ -502,7 +502,15 @@ dt_pid_per_mod(void *arg, const prmap_t *pmp, const char *obj)
 	pp->dpp_dev = pmp->pr_dev;
 	pp->dpp_inum = pmp->pr_inum;
 	pp->dpp_vaddr = pmp->pr_file->first_segment->pr_vaddr;
-	pp->dpp_base = (pmp->pr_mflags & MA_PIC) ? pp->dpp_vaddr : 0;
+
+	/*
+	 * The address in a "-" probe name is a link-time address: add the
+	 * object's load bias.  The first segment's load address is only the
+	 * bias if the object is linked at 0, and MA_PIC is not yet known when
+	 * attaching to a running process.
+	 */
+	if (Paddr_to_load_bias(dpr->dpr_proc, pmp->pr_vaddr, &pp->dpp_base) < 0)
+		pp->dpp_base = (pmp->pr_mflags & MA_PIC) ? pp->dpp_vaddr : 0;
 	pp->dpp_file = pmp->pr_file;
 
 	/*
