@@ -613,8 +613,7 @@ dt_module_delete_registered(dtrace_hdl_t *dtp, dt_module_t *dmp)
 }
 
 static int
-dt_module_init_elf_impl(dtrace_hdl_t *dtp, dt_module_t *dmp,
-    int unregister_on_error)
+dt_module_init_elf(dtrace_hdl_t *dtp, dt_module_t *dmp)
 {
 	int fd, err, bits;
 	size_t shstrs;
@@ -645,9 +644,8 @@ dt_module_init_elf_impl(dtrace_hdl_t *dtp, dt_module_t *dmp,
 	    elf_getshdrstrndx(dmp->dm_elf, &shstrs) == -1) {
 		dt_dprintf("failed to load %s: %s\n", dmp->dm_file,
 		    elf_errmsg(elf_errno()));
-		if (unregister_on_error)
-			dt_module_delete_registered(dtp, dmp);
-		return dt_set_errno(dtp, EDT_OBJIO);
+		err = EDT_OBJIO;
+		goto invalid;
 	}
 
 	switch (gelf_getclass(dmp->dm_elf)) {
@@ -662,21 +660,21 @@ dt_module_init_elf_impl(dtrace_hdl_t *dtp, dt_module_t *dmp,
 	default:
 		dt_dprintf("failed to load %s: unknown ELF class\n",
 		    dmp->dm_file);
-		if (unregister_on_error)
-			dt_module_delete_registered(dtp, dmp);
-		return dt_set_errno(dtp, EDT_ELFCLASS);
+		err = EDT_ELFCLASS;
+		goto invalid;
 	}
 
 	dt_dprintf("opened %d-bit module %s (%s)\n", bits, dmp->dm_name,
 	    dmp->dm_file);
 
 	return 0;
-}
 
-static int
-dt_module_init_elf(dtrace_hdl_t *dtp, dt_module_t *dmp)
-{
-	return dt_module_init_elf_impl(dtp, dmp, 1);
+invalid:
+	if (dmp->dm_ctfp != NULL)
+		dt_module_clear_elf(dmp);
+	else
+		dt_module_delete_registered(dtp, dmp);
+	return dt_set_errno(dtp, err);
 }
 
 static int
@@ -791,6 +789,53 @@ out:
 		elf_end(mod.dm_elf);
 	close(fd);
 	return ctfa;
+}
+
+typedef struct dt_ctfa_member {
+	const char *name;
+	ctf_sect_t section;
+} dt_ctfa_member_t;
+
+static int
+dt_ctfa_find_member(const char *name, const void *data, size_t size, void *arg)
+{
+	dt_ctfa_member_t *member = arg;
+
+	if (strcmp(name, member->name) != 0)
+		return 0;
+
+	member->section.cts_data = data;
+	member->section.cts_size = size;
+	return 1;
+}
+
+/*
+ * Open only the child dictionary.  A named libctf open also imports a
+ * parent from its archive cache, which would reopen the shared dictionary
+ * already owned by DTrace.  The caller imports DTrace's parent below.
+ */
+static ctf_file_t *
+dt_ctfa_open_member(dtrace_hdl_t *dtp, const char *name, ctf_file_t *shared)
+{
+	dt_ctfa_member_t member = {
+		.name = name,
+		.section = { .cts_name = ".ctf", .cts_entsize = 1 },
+	};
+	ctf_file_t *fp;
+	int rc;
+
+	rc = ctf_archive_raw_iter(dtp->dt_ctfa, dt_ctfa_find_member, &member);
+	if (rc != 1) {
+		dtp->dt_ctferr = rc < 0 ? -rc : ECTF_ARNNAME;
+		return NULL;
+	}
+
+	dtp->dt_ctferr = 0;
+	fp = ctf_bufopen(&member.section, NULL, NULL, &dtp->dt_ctferr);
+	if (fp != NULL)
+		ctf_setmodel(fp, ctf_getmodel(shared));
+
+	return fp;
 }
 #endif
 
@@ -951,27 +996,20 @@ dt_module_load_symbols(dtrace_hdl_t *dtp, dt_module_t *dmp,
 	return 0;
 }
 
+/* Finish loading a module after CTF discovery, using its ELF file as needed. */
 static int
-dt_module_load(dtrace_hdl_t *dtp, dt_module_t *dmp)
+dt_module_load_elf(dtrace_hdl_t *dtp, dt_module_t *dmp)
 {
 	if (dmp->dm_flags & DT_DM_LOADED)
 		return 0; /* module is already loaded */
 
-	/*
-	 * A non-kernel module with a known file was explicitly created as a
-	 * userspace module.  Its CTF, if any, is in that ELF object; do not let
-	 * kernel module discovery reclassify it as an unloaded kernel module.
-	 */
-	if ((dmp->dm_flags & DT_DM_KERNEL) || dmp->dm_file[0] == '\0') {
-		/* Load BTF data for the kernel module. */
-		if (!(dmp->dm_flags & DT_DM_SHARED))
-			dt_kern_module_find_btf(dtp, dmp);
+	if ((dmp->dm_flags & DT_DM_KERNEL) &&
+	    (dmp->dm_ctfp == NULL || (dmp->dm_flags & DT_DM_KERN_UNLOADED))) {
+		dt_kern_path_t *path = dt_kern_path_lookup_by_name(dtp,
+		    (dmp->dm_flags & DT_DM_SHARED) ? "ctf" : dmp->dm_name);
 
-		/*
-		 * Find where the kernel module is and preliminarily load its CTF.
-		 * If this fails, dt_module_init_elf() reports the error below.
-		 */
-		dt_kern_module_find_ctf(dtp, dmp);
+		if (path != NULL)
+			strlcpy(dmp->dm_file, path->dkp_path, sizeof(dmp->dm_file));
 	}
 
 	/* An archive- or BTF-backed shared dictionary has no ELF symbols. */
@@ -1060,6 +1098,26 @@ dt_module_load(dtrace_hdl_t *dtp, dt_module_t *dmp)
 oom:
 	dt_module_clear_elf(dmp);
 	return dt_set_errno(dtp, EDT_NOMEM);
+}
+
+static int
+dt_module_load(dtrace_hdl_t *dtp, dt_module_t *dmp)
+{
+	if (dmp->dm_flags & DT_DM_LOADED)
+		return 0;
+
+	/*
+	 * Retain CTF across ELF load retries.  A known file on a non-kernel
+	 * module belongs to userspace and supplies its own CTF.
+	 */
+	if (dmp->dm_ctfp == NULL &&
+	    ((dmp->dm_flags & DT_DM_KERNEL) || dmp->dm_file[0] == '\0')) {
+		if (!(dmp->dm_flags & DT_DM_SHARED))
+			dt_kern_module_find_btf(dtp, dmp);
+		dt_kern_module_find_ctf(dtp, dmp);
+	}
+
+	return dt_module_load_elf(dtp, dmp);
 }
 
 /*
@@ -1533,16 +1591,22 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
 	if (dmp == shared && shared->dm_ctfp != NULL)
 		return;
 
-	/* Older kernels carry the shared dictionary in the ctf module. */
-	if (dmp != shared && shared->dm_ctfp == NULL)
+	/* Load the legacy ctf.ko fallback without retrying archive discovery. */
+	if (dmp != shared && shared->dm_ctfp == NULL &&
+	    dt_module_load_elf(dtp, shared) == 0)
 		dt_module_getctf(dtp, shared);
 
 	if (dtp->dt_ctfa != NULL) {
 		dt_dprintf("Loading CTF for module %s from archive.\n",
 		    dmp->dm_name);
 
+#ifdef HAVE_LIBCTF
+		dmp->dm_ctfp = dt_ctfa_open_member(dtp, dmp->dm_name,
+		    shared->dm_ctfp);
+#else
 		dmp->dm_ctfp = ctf_arc_open_by_name(dtp->dt_ctfa,
 		    dmp->dm_name, &dtp->dt_ctferr);
+#endif
 
 		if (dmp->dm_ctfp == NULL) {
 			dt_dprintf("Cannot open CTF for module %s in CTF "
@@ -1562,15 +1626,14 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
 		 * We do not yet support parent CTF that is not the shared CTF
 		 * from the CTF archive; this support will only ever be needed
 		 * for userspace CTF, and for that we can always get the CTF
-		 * from the same archive as the child dict's in any case (and it
-		 * is done for us by libctf).
+		 * from the same archive as the child dictionary.
 		 *
 		 * Don't even try to keep CTF around if parent importing fails:
 		 * CTF with its parent types sliced off is useless.
 		 */
 		if ((parent = ctf_parent_name(dmp->dm_ctfp)) != NULL) {
 			assert(strcmp(parent, "shared_ctf") == 0);
-			if (ctf_import(dmp->dm_ctfp, dt_module_shared_ctf(dtp)) < 0) {
+			if (ctf_import(dmp->dm_ctfp, shared->dm_ctfp) < 0) {
 				dt_dprintf("Importing of CTF for %s "
 				    "failed: %s\n", dmp->dm_name,
 				    ctf_errmsg(ctf_errno(dmp->dm_ctfp)));
@@ -1597,26 +1660,6 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
 #else
 	}
 #endif
-
-	/*
-	 * No CTF archive, module not present in it, or module not loaded so
-	 * we'll need its symbol table later on.  Check for a standalone module.
-	 */
-	if ((dmp->dm_ctfp == NULL) || (dmp->dm_flags & DT_DM_KERN_UNLOADED)) {
-		dt_kern_path_t *dkpp = NULL;
-
-		dkpp = dt_kern_path_lookup_by_name(dtp,
-		    dmp == shared ? "ctf" : dmp->dm_name);
-
-		/*
-		 * Not found, or not a kernel module at all?  That's quite
-		 * acceptable: just return.
-		 */
-		if (!dkpp || !(dmp->dm_flags & DT_DM_KERNEL))
-			return;
-
-		strlcpy(dmp->dm_file, dkpp->dkp_path, sizeof(dmp->dm_file));
-	}
 }
 
 #define PROBE_LIST		TRACEFS "available_filter_functions"
@@ -2317,6 +2360,10 @@ dt_module_from_object(dtrace_hdl_t *dtp, const char *object)
 	else if (object == DTRACE_OBJ_DDEFS)
 		dmp = dtp->dt_ddefs;
 	else {
+		/* Kernel symbols from ctf.ko are recorded under shared_ctf. */
+		if (strcmp(object, "ctf") == 0 &&
+		    dt_module_lookup_by_name(dtp, object) == NULL)
+			object = "shared_ctf";
 		dmp = dt_module_create(dtp, object);
 		err = EDT_NOMEM;
 	}

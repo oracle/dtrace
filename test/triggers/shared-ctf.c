@@ -43,6 +43,23 @@ __wrap_open64(const char *path, int flags, ...)
 }
 
 #ifdef HAVE_LIBCTF
+static int archive_parent_opens, archive_child_opens;
+
+extern ctf_file_t *__real_ctf_arc_open_by_name(const ctf_archive_t *,
+    const char *, int *);
+
+ctf_file_t *
+__wrap_ctf_arc_open_by_name(const ctf_archive_t *archive, const char *name,
+    int *err)
+{
+	if (strcmp(name, "shared_ctf") == 0)
+		archive_parent_opens++;
+	else
+		archive_child_opens++;
+
+	return __real_ctf_arc_open_by_name(archive, name, err);
+}
+
 #define CHECK(expr) do { \
 	if (!(expr)) { \
 		fprintf(stderr, "Check failed at line %d: %s\n", __LINE__, #expr); \
@@ -91,10 +108,13 @@ write_elf(const char *path, void *contents, size_t size)
 }
 
 static int
-write_archive(const char *path, const char *embedded, const char *rawpath)
+write_archive(const char *path, const char *embedded, const char *rawpath,
+    const char *no_parent)
 {
 	ctf_dict_t *dicts[2];
-	const char *names[] = { "shared_ctf", "vmlinux" };
+	ctf_dict_t *members[3];
+	const char *names[] = { "shared_ctf", "vmlinux", "shared_ctf_test_child" };
+	const char *unrelated[] = { "unrelated_one", "unrelated_two" };
 	ctf_encoding_t enc = { CTF_INT_SIGNED, 0, 32 };
 	ctf_id_t integer, structure;
 	FILE *raw;
@@ -118,8 +138,10 @@ write_archive(const char *path, const char *embedded, const char *rawpath)
 	CHECK(ctf_parent_name_set(dicts[1], "shared_ctf") == 0);
 	CHECK(ctf_add_integer(dicts[1], CTF_ADD_ROOT, "module_test_int", &enc) != CTF_ERR);
 	CHECK(ctf_update(dicts[1]) == 0);
+	members[0] = dicts[0];
+	members[1] = members[2] = dicts[1];
 	CHECK((raw = tmpfile()) != NULL);
-	CHECK(ctf_arc_write_fd(fileno(raw), dicts, 2, names, 0) == 0);
+	CHECK(ctf_arc_write_fd(fileno(raw), members, 3, names, 0) == 0);
 	CHECK(fseek(raw, 0, SEEK_END) == 0);
 	CHECK((size = ftell(raw)) > 0);
 	CHECK((contents = malloc(size)) != NULL);
@@ -130,6 +152,10 @@ write_archive(const char *path, const char *embedded, const char *rawpath)
 	CHECK(embedded_data != NULL);
 	CHECK(write_elf(embedded, embedded_data, embedded_size) == 0);
 	free(embedded_data);
+	members[1] = dicts[0];
+	CHECK((raw = fopen(no_parent, "w+b")) != NULL);
+	CHECK(ctf_arc_write_fd(fileno(raw), members, 2, unrelated, 0) == 0);
+	CHECK(fclose(raw) == 0);
 	ctf_close(dicts[1]);
 	ctf_close(dicts[0]);
 
@@ -193,6 +219,7 @@ check_source(const char *ctfpath, const char *btfpath, int archived,
 	CHECK((dtp = dtrace_open(DTRACE_VERSION, DTRACE_O_LP64, &err)) != NULL);
 	CHECK(dtrace_setopt(dtp, "ctfpath", ctfpath) == 0);
 	CHECK(dtrace_setopt(dtp, "btfpath", btfpath) == 0);
+	archive_parent_opens = archive_child_opens = 0;
 
 	/* Updates preserve dictionaries and BTF after parents and children load. */
 	for (i = 0; i < 3; i++) {
@@ -231,6 +258,14 @@ check_source(const char *ctfpath, const char *btfpath, int archived,
 		if (archived) {
 			CHECK(dtrace_lookup_by_type(dtp, "vmlinux", "module_test_int", &ti) == 0);
 			CHECK(ctf_lookup_by_name(parent, "module_test_int") == CTF_ERR);
+			CHECK((child = dt_module_create(dtp, "shared_ctf_test_child")) != NULL);
+			child->dm_flags |= DT_DM_KERNEL;
+			CHECK(dtrace_lookup_by_type(dtp, child->dm_name,
+			    "struct shared_test", &ti) == 0);
+			CHECK(ti.dtt_ctfp == child->dm_ctfp && ti.dtt_ctfp != kernel_ctf);
+			CHECK(ctf_parent_dict(ti.dtt_ctfp) == parent);
+			CHECK(archive_parent_opens == 1);
+			CHECK(archive_child_opens == 0);
 		} else {
 			GElf_Sym sym;
 
@@ -249,6 +284,76 @@ check_source(const char *ctfpath, const char *btfpath, int archived,
 	dtrace_close(dtp);
 	return 0;
 }
+
+static int
+check_child_retry(const char *archive, const char *embedded)
+{
+	const char *name = "shared_ctf_test_child";
+	dtrace_hdl_t *dtp;
+	dtrace_typeinfo_t ti;
+	dt_module_t *child;
+	ctf_file_t *ctf;
+	int err;
+
+	CHECK((dtp = dtrace_open(DTRACE_VERSION, DTRACE_O_LP64, &err)) != NULL);
+	CHECK(dtrace_setopt(dtp, "ctfpath", archive) == 0);
+	CHECK(dtrace_setopt(dtp, "btfpath", "none") == 0);
+	/* The archive member is available before its module's ELF file. */
+	dt_htab_destroy(dtp->dt_kernpaths);
+	dtp->dt_kernpaths = NULL;
+	CHECK(dt_kern_path_create(dtp, strdup("unused"), strdup(embedded)) != NULL);
+	CHECK(dtrace_lookup_by_type(dtp, name, "module_test_int", &ti) == -1);
+	CHECK((child = dt_module_lookup_by_name(dtp, name)) != NULL);
+	CHECK((ctf = child->dm_ctfp) != NULL);
+	CHECK((child->dm_flags & DT_DM_LOADED) == 0);
+	CHECK(dtrace_lookup_by_type(dtp, name, "module_test_int", &ti) == -1);
+	CHECK(child->dm_ctfp == ctf);
+	/* A file that cannot be read as ELF must leave the dictionary intact. */
+	CHECK(dt_kern_path_create(dtp, strdup(name), strdup(archive)) != NULL);
+	CHECK(dtrace_lookup_by_type(dtp, name, "module_test_int", &ti) == -1);
+	CHECK(dt_module_lookup_by_name(dtp, name) == child);
+	CHECK(child->dm_elf == NULL && child->dm_ctfp == ctf);
+	dt_htab_destroy(dtp->dt_kernpaths);
+	dtp->dt_kernpaths = NULL;
+	CHECK(dt_kern_path_create(dtp, strdup(name), strdup(embedded)) != NULL);
+	CHECK(dtrace_lookup_by_type(dtp, name, "module_test_int", &ti) == 0);
+	CHECK(ti.dtt_ctfp == ctf);
+	CHECK(ctf_parent_dict(ctf) == dt_module_shared_ctf(dtp));
+	dtrace_close(dtp);
+	return 0;
+}
+
+static int
+check_archive_without_parent(const char *archive, const char *embedded)
+{
+	dtrace_hdl_t *dtp;
+	dtrace_typeinfo_t ti;
+	int err;
+
+	CHECK((dtp = dtrace_open(DTRACE_VERSION, DTRACE_O_LP64, &err)) != NULL);
+	CHECK(dtrace_setopt(dtp, "ctfpath", archive) == 0);
+	CHECK(dtrace_setopt(dtp, "btfpath", "none") == 0);
+	dt_htab_destroy(dtp->dt_kernpaths);
+	dtp->dt_kernpaths = NULL;
+	CHECK(dt_kern_path_create(dtp, strdup("ctf"), strdup(embedded)) != NULL);
+
+	/* A module lookup tries the archive once before loading ctf.ko. */
+	watched_archive = archive;
+	archive_opens = 0;
+	CHECK(dtrace_lookup_by_type(dtp, "shared_ctf_test_absent",
+	    "struct shared_test", &ti) == -1);
+	CHECK(archive_opens == 1);
+	CHECK(dt_module_shared_ctf(dtp) != NULL);
+	CHECK(dtrace_lookup_by_type(dtp, "shared_ctf", "struct shared_test", &ti) == 0);
+	CHECK(ti.dtt_ctfp == dt_module_shared_ctf(dtp));
+	CHECK(dtrace_lookup_by_type(dtp, "ctf", "struct shared_test", &ti) == 0);
+	CHECK(ti.dtt_ctfp == dt_module_shared_ctf(dtp));
+	CHECK(archive_opens == 1);
+	watched_archive = NULL;
+	dtrace_close(dtp);
+	return 0;
+}
+
 static int
 check_embedded(const char *missing, const char *embedded)
 {
@@ -291,6 +396,9 @@ check_embedded(const char *missing, const char *embedded)
 
 	/* The old ctf.ko dictionary becomes the synthetic module's dictionary. */
 	CHECK(dt_kern_path_create(dtp, strdup("ctf"), strdup(embedded)) != NULL);
+	CHECK(dtrace_lookup_by_type(dtp, "ctf", "struct shared_test", &ti) == 0);
+	CHECK(ti.dtt_ctfp == dt_module_shared_ctf(dtp));
+	CHECK(dt_module_lookup_by_ctf(dtp, ti.dtt_ctfp) == shared);
 	for (i = 0; i < 3; i++) {
 		CHECK(dtrace_lookup_by_type(dtp, "shared_ctf", "struct shared_test", &ti) == 0);
 		CHECK(ti.dtt_ctfp == dt_module_shared_ctf(dtp));
@@ -310,7 +418,7 @@ main(int argc, char **argv)
 {
 #ifdef HAVE_LIBCTF
 	char archive[PATH_MAX], btf[PATH_MAX], missing[PATH_MAX], embedded[PATH_MAX];
-	char raw[PATH_MAX];
+	char raw[PATH_MAX], no_parent[PATH_MAX];
 
 	CHECK(argc == 2);
 	snprintf(archive, sizeof(archive), "%s/test.ctfa", argv[1]);
@@ -318,7 +426,8 @@ main(int argc, char **argv)
 	snprintf(missing, sizeof(missing), "%s/missing.ctfa", argv[1]);
 	snprintf(embedded, sizeof(embedded), "%s/ctf.ko", argv[1]);
 	snprintf(raw, sizeof(raw), "%s/raw.ctfa", argv[1]);
-	CHECK(write_archive(archive, embedded, raw) == 0);
+	snprintf(no_parent, sizeof(no_parent), "%s/no-parent.ctfa", argv[1]);
+	CHECK(write_archive(archive, embedded, raw, no_parent) == 0);
 	CHECK(write_btf(btf) == 0);
 	CHECK(check_source(archive, "none", 1, 0) == 0);
 	CHECK(check_source(archive, "none", 1, 1) == 0);
@@ -326,6 +435,8 @@ main(int argc, char **argv)
 	CHECK(check_source(raw, "none", 1, 1) == 0);
 	CHECK(check_source(missing, argv[1], 0, 0) == 0);
 	CHECK(check_source(missing, argv[1], 0, 1) == 0);
+	CHECK(check_child_retry(raw, embedded) == 0);
+	CHECK(check_archive_without_parent(no_parent, embedded) == 0);
 	CHECK(check_embedded(missing, embedded) == 0);
 #endif
 	return 0;
